@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using Soenneker.QrCodes.Reader.Abstract;
 using Soenneker.QrCodes.Reader.Internal;
 
@@ -6,6 +7,8 @@ namespace Soenneker.QrCodes.Reader;
 
 public sealed class QrCodesReader : IQrCodesReader
 {
+    private static readonly QrCodeReaderOptions Defaults = new();
+
     public QrCodeReadResult? ReadModules(bool[,] modules, QrCodeReaderOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(modules);
@@ -15,10 +18,7 @@ public sealed class QrCodesReader : IQrCodesReader
             throw new ArgumentException("Expected a square Model 2 grid, without its quiet zone.", nameof(modules));
         QrCodeReadResult? result = QrMatrixDecoder.Decode(modules, options.TryMirrored);
         if (result != null || !options.TryInverted) return result;
-        var inverted = new bool[size, size];
-        for (int y = 0; y < size; y++)
-            for (int x = 0; x < size; x++) inverted[y, x] = !modules[y, x];
-        return QrMatrixDecoder.Decode(inverted, options.TryMirrored);
+        return QrMatrixDecoder.Decode(modules, options.TryMirrored, inverted: true);
     }
 
     public QrCodeReadResult? ReadGrayscale(ReadOnlySpan<byte> pixels, int width, int height, QrCodeReaderOptions? options = null)
@@ -32,26 +32,34 @@ public sealed class QrCodesReader : IQrCodesReader
     {
         options = Validate(options);
         ValidateImage(pixels.Length, width, height, 4, options);
-        var gray = new byte[width * height];
-        for (int i = 0; i < gray.Length; i++)
+        int count = width * height;
+        byte[] gray = ArrayPool<byte>.Shared.Rent(count);
+        try
         {
-            int offset = i * 4;
-            int luminance = (pixels[offset] * 299 + pixels[offset + 1] * 587 + pixels[offset + 2] * 114 + 500) / 1000;
-            gray[i] = (byte)((luminance * pixels[offset + 3] + 255 * (255 - pixels[offset + 3]) + 127) / 255);
+            for (int i = 0; i < count; i++)
+            {
+                int offset = i * 4;
+                int luminance = (pixels[offset] * 299 + pixels[offset + 1] * 587 + pixels[offset + 2] * 114 + 500) / 1000;
+                gray[i] = (byte)((luminance * pixels[offset + 3] + 255 * (255 - pixels[offset + 3]) + 127) / 255);
+            }
+            return QrDetector.Read(gray.AsSpan(0, count), width, height, options);
         }
-        return QrDetector.Read(gray, width, height, options);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(gray, clearArray: true);
+        }
     }
 
     public QrCodeReadResult? ReadPng(ReadOnlySpan<byte> png, QrCodeReaderOptions? options = null)
     {
         options = Validate(options);
-        GrayImage image = PngReader.Decode(png, options.MaxPixels);
+        using GrayImage image = PngReader.Decode(png, options.MaxPixels);
         return QrDetector.Read(image.Pixels, image.Width, image.Height, options);
     }
 
     private static QrCodeReaderOptions Validate(QrCodeReaderOptions? options)
     {
-        options ??= new QrCodeReaderOptions();
+        options ??= Defaults;
         if (options.MaxPixels is < 1 or > 64_000_000)
             throw new ArgumentOutOfRangeException(nameof(options.MaxPixels));
         return options;

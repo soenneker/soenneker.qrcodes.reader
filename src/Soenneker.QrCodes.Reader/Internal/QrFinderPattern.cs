@@ -1,3 +1,3 @@
 namespace Soenneker.QrCodes.Reader.Internal;
 
-internal sealed record QrFinderPattern(double X, double Y, double Module, int Hits);
+internal readonly record struct QrFinderPattern(double X, double Y, double Module, int Hits);

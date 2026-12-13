@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text;
 
 namespace Soenneker.QrCodes.Reader.Internal;
@@ -9,18 +8,29 @@ internal static class QrPayloadDecoder
 {
     private const string Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
-    internal static QrCodeReadResult? Decode(byte[] data, int version, QrCodeErrorCorrection level, int corrected)
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly UnicodeEncoding Utf16BigEndian = new(true, false, true);
+
+    internal static QrCodeReadResult? Decode(ReadOnlySpan<byte> data, int version, QrCodeErrorCorrection level, int corrected)
     {
-        int bit = 0;
-        int Read(int count)
+        var reader = new QrBitReader(data);
+        // Keep the first segment as the result unless another segment actually follows.
+        byte[]? firstBytes = null;
+        string? firstText = null;
+        StringBuilder? text = null;
+        List<byte>? payload = null;
+        void Append(byte[] bytes, string value)
         {
-            if (count > data.Length * 8 - bit) throw new FormatException();
-            int value = 0;
-            for (int i = 0; i < count; i++, bit++) value = (value << 1) | ((data[bit / 8] >> (7 - bit % 8)) & 1);
-            return value;
+            if (firstBytes is null)
+            {
+                firstBytes = bytes;
+                firstText = value;
+                return;
+            }
+            (payload ??= [.. firstBytes]).AddRange(bytes);
+            (text ??= new StringBuilder(firstText)).Append(value);
         }
-        var text = new StringBuilder();
-        var payload = new List<byte>();
+
         Encoding encoding = Encoding.Latin1;
         bool gs1 = false, fnc1 = false;
         byte? applicationIndicator = null;
@@ -28,16 +38,16 @@ internal static class QrPayloadDecoder
         byte? parity = null;
         try
         {
-            while (data.Length * 8 - bit >= 4)
+            while (reader.Remaining >= 4)
             {
-                int mode = Read(4);
+                int mode = reader.Read(4);
                 if (mode == 0) break;
                 if (mode == 7)
                 {
-                    int eci = Read(8);
+                    int eci = reader.Read(8);
                     if ((eci & 0x80) == 0) { }
-                    else if ((eci & 0xC0) == 0x80) eci = ((eci & 0x3F) << 8) | Read(8);
-                    else if ((eci & 0xE0) == 0xC0) eci = ((eci & 0x1F) << 16) | Read(16);
+                    else if ((eci & 0xC0) == 0x80) eci = ((eci & 0x3F) << 8) | reader.Read(8);
+                    else if ((eci & 0xE0) == 0xC0) eci = ((eci & 0x1F) << 16) | reader.Read(16);
                     else return null;
                     encoding = EciEncoding(eci) ?? throw new FormatException();
                     continue;
@@ -46,13 +56,13 @@ internal static class QrPayloadDecoder
                 {
                     fnc1 = true;
                     if (mode == 5) gs1 = true;
-                    else applicationIndicator = (byte)Read(8);
+                    else applicationIndicator = (byte)reader.Read(8);
                     continue;
                 }
                 if (mode == 3)
                 {
                     if (sequence != null) return null;
-                    sequence = Read(4); total = Read(4) + 1; parity = (byte)Read(8);
+                    sequence = reader.Read(4); total = reader.Read(4) + 1; parity = (byte)reader.Read(8);
                     if (sequence >= total) return null;
                     continue;
                 }
@@ -62,21 +72,22 @@ internal static class QrPayloadDecoder
                     1 => 10 + group * 2, 2 => 9 + group * 2, 4 => version < 10 ? 8 : 16,
                     8 or 13 => 8 + group * 2, _ => throw new FormatException()
                 };
-                if (mode == 13 && Read(4) != 1) return null; // Hanzi subset GB2312.
-                int count = Read(countBits);
+                if (mode == 13 && reader.Read(4) != 1) return null; // Hanzi subset GB2312.
+                int count = reader.Read(countBits);
                 if (mode == 4)
                 {
+                    if (count > reader.Remaining / 8) return null;
                     var bytes = new byte[count];
-                    for (int i = 0; i < count; i++) bytes[i] = (byte)Read(8);
-                    payload.AddRange(bytes);
-                    text.Append(encoding.GetString(bytes));
+                    reader.ReadBytes(bytes);
+                    Append(bytes, encoding.GetString(bytes));
                 }
                 else if (mode is 8 or 13)
                 {
+                    if (count > reader.Remaining / 13) return null;
                     var bytes = new byte[count * 2];
                     for (int i = 0; i < count; i++)
                     {
-                        int value = Read(13);
+                        int value = reader.Read(13);
                         int encoded;
                         if (mode == 8)
                         {
@@ -91,20 +102,25 @@ internal static class QrPayloadDecoder
                         bytes[i * 2] = (byte)(encoded >> 8);
                         bytes[i * 2 + 1] = (byte)encoded;
                     }
-                    payload.AddRange(bytes);
-                    text.Append(LegacyEncoding(mode == 8 ? 932 : 936).GetString(bytes));
+                    Append(bytes, LegacyEncoding(mode == 8 ? 932 : 936).GetString(bytes));
                 }
                 else
                 {
-                    var segment = new StringBuilder();
+                    int bits = mode == 1 ? count / 3 * 10 + (count % 3 == 0 ? 0 : count % 3 == 1 ? 4 : 7)
+                                         : count / 2 * 11 + count % 2 * 6;
+                    if (bits > reader.Remaining) return null;
+                    var bytes = new byte[count];
+                    int written = 0;
                     if (mode == 1)
                     {
                         while (count > 0)
                         {
                             int digits = Math.Min(3, count);
-                            int value = Read(digits == 3 ? 10 : digits == 2 ? 7 : 4);
+                            int value = reader.Read(digits == 3 ? 10 : digits == 2 ? 7 : 4);
                             if (value >= (digits == 3 ? 1000 : digits == 2 ? 100 : 10)) return null;
-                            segment.Append(value.ToString(digits == 3 ? "D3" : digits == 2 ? "D2" : "D1", CultureInfo.InvariantCulture));
+                            if (digits == 3) bytes[written++] = (byte)('0' + value / 100);
+                            if (digits >= 2) bytes[written++] = (byte)('0' + value / 10 % 10);
+                            bytes[written++] = (byte)('0' + value % 10);
                             count -= digits;
                         }
                     }
@@ -112,37 +128,36 @@ internal static class QrPayloadDecoder
                     {
                         while (count >= 2)
                         {
-                            int value = Read(11);
+                            int value = reader.Read(11);
                             if (value >= 45 * 45) return null;
-                            segment.Append(Alphabet[value / 45]).Append(Alphabet[value % 45]);
+                            bytes[written++] = (byte)Alphabet[value / 45];
+                            bytes[written++] = (byte)Alphabet[value % 45];
                             count -= 2;
                         }
                         if (count == 1)
                         {
-                            int value = Read(6);
+                            int value = reader.Read(6);
                             if (value >= 45) return null;
-                            segment.Append(Alphabet[value]);
+                            bytes[written++] = (byte)Alphabet[value];
                         }
-                    }
-                    string valueText = segment.ToString();
-                    if (fnc1 && mode == 2)
-                    {
-                        segment.Clear();
-                        for (int i = 0; i < valueText.Length; i++)
+                        if (fnc1)
                         {
-                            if (valueText[i] != '%') segment.Append(valueText[i]);
-                            else if (i + 1 < valueText.Length && valueText[i + 1] == '%') { segment.Append('%'); i++; }
-                            else segment.Append('\u001D');
+                            int target = 0;
+                            for (int i = 0; i < written; i++)
+                            {
+                                if (bytes[i] != '%') bytes[target++] = bytes[i];
+                                else if (i + 1 < written && bytes[i + 1] == '%') { bytes[target++] = (byte)'%'; i++; }
+                                else bytes[target++] = 0x1D;
+                            }
+                            if (target != written) Array.Resize(ref bytes, target);
                         }
-                        valueText = segment.ToString();
                     }
-                    payload.AddRange(Encoding.ASCII.GetBytes(valueText));
-                    text.Append(valueText);
+                    Append(bytes, Encoding.ASCII.GetString(bytes));
                 }
             }
             return new QrCodeReadResult
             {
-                Text = text.ToString(), PayloadBytes = payload.ToArray(), Version = version,
+                Text = text?.ToString() ?? firstText ?? string.Empty, PayloadBytes = payload?.ToArray() ?? firstBytes ?? [], Version = version,
                 ErrorCorrection = level, CorrectedCodewords = corrected, IsGs1 = gs1,
                 Fnc1ApplicationIndicator = applicationIndicator,
                 SequenceNumber = sequence, SequenceCount = total, SequenceParity = parity
@@ -165,7 +180,7 @@ internal static class QrPayloadDecoder
         15 => LegacyEncoding(28603), 16 => LegacyEncoding(28604), 17 => LegacyEncoding(28605), 18 => LegacyEncoding(28606),
         20 => LegacyEncoding(932), 21 => LegacyEncoding(1250), 22 => LegacyEncoding(1251),
         23 => LegacyEncoding(1252), 24 => LegacyEncoding(1256),
-        25 => new UnicodeEncoding(true, false, true), 26 => new UTF8Encoding(false, true),
+        25 => Utf16BigEndian, 26 => Utf8,
         27 or 170 => Encoding.GetEncoding("us-ascii", EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback),
         28 => LegacyEncoding(950), 29 => LegacyEncoding(54936), 30 => LegacyEncoding(51949),
         _ => null

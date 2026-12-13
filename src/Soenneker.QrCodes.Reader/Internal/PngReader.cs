@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
 using System.IO.Compression;
@@ -10,7 +11,8 @@ internal static class PngReader
     internal static GrayImage Decode(ReadOnlySpan<byte> png, int maxPixels)
     {
         if (png.Length > 64 * 1024 * 1024) throw new ArgumentException("PNG input exceeds 64 MiB.", nameof(png));
-        if (png.Length < 8 || !png[..8].SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+        ReadOnlySpan<byte> signature = [137, 80, 78, 71, 13, 10, 26, 10];
+        if (!png.StartsWith(signature))
             throw new InvalidDataException("Invalid PNG signature.");
         int width = 0, height = 0, depth = 0, color = 0, channels = 0, interlace = 0;
         bool header = false, imageData = false, imageEnded = false, ended = false;
@@ -84,15 +86,19 @@ internal static class PngReader
             throw new InvalidDataException("Invalid PNG zlib header.");
         uint expectedAdler = BinaryPrimitives.ReadUInt32BigEndian(zlibBytes[^4..]);
         uint adlerA = 1, adlerB = 0;
-        var pixels = new byte[width * height];
         compressed.Position = 0;
-        using var zlib = new ZLibStream(compressed, CompressionMode.Decompress);
+        int maxRowBytes = (width * channels * depth + 7) / 8;
+        byte[] rows = ArrayPool<byte>.Shared.Rent(2 * maxRowBytes);
+        GrayImage? image = null;
         try
         {
-            int[] startX = interlace == 0 ? [0] : [0, 4, 0, 2, 0, 1, 0];
-            int[] startY = interlace == 0 ? [0] : [0, 0, 4, 0, 2, 0, 1];
-            int[] stepX = interlace == 0 ? [1] : [8, 8, 4, 4, 2, 2, 1];
-            int[] stepY = interlace == 0 ? [1] : [8, 8, 8, 4, 4, 2, 2];
+            using var zlib = new ZLibStream(compressed, CompressionMode.Decompress);
+            image = new GrayImage(width, height);
+            Span<byte> pixels = image.Pixels;
+            ReadOnlySpan<int> startX = interlace == 0 ? [0] : [0, 4, 0, 2, 0, 1, 0];
+            ReadOnlySpan<int> startY = interlace == 0 ? [0] : [0, 0, 4, 0, 2, 0, 1];
+            ReadOnlySpan<int> stepX = interlace == 0 ? [1] : [8, 8, 4, 4, 2, 2, 1];
+            ReadOnlySpan<int> stepY = interlace == 0 ? [1] : [8, 8, 8, 4, 4, 2, 2];
             int bytesPerPixel = Math.Max(1, (channels * depth + 7) / 8);
             for (int pass = 0; pass < startX.Length; pass++)
             {
@@ -100,8 +106,9 @@ internal static class PngReader
                 int passHeight = (height - startY[pass] + stepY[pass] - 1) / stepY[pass];
                 if (passWidth <= 0 || passHeight <= 0) continue;
                 int rowBytes = (passWidth * channels * depth + 7) / 8;
-                var previous = new byte[rowBytes];
-                var row = new byte[rowBytes];
+                Span<byte> previous = rows.AsSpan(0, rowBytes);
+                Span<byte> row = rows.AsSpan(rowBytes, rowBytes);
+                previous.Clear();
                 for (int y = 0; y < passHeight; y++)
                 {
                     int filter = zlib.ReadByte();
@@ -114,7 +121,7 @@ internal static class PngReader
                         adlerA = (adlerA + value) % 65521;
                         adlerB = (adlerB + adlerA) % 65521;
                     }
-                    for (int i = 0; i < row.Length; i++)
+                    for (int i = 0; filter != 0 && i < row.Length; i++)
                     {
                         int left = i >= bytesPerPixel ? row[i - bytesPerPixel] : 0;
                         int above = previous[i];
@@ -125,22 +132,37 @@ internal static class PngReader
                     for (int x = 0; x < passWidth; x++)
                         pixels[(startY[pass] + y * stepY[pass]) * width + startX[pass] + x * stepX[pass]] =
                             Luminance(row, x, color, channels, depth, palette, transparency);
-                    (row, previous) = (previous, row);
+                    Span<byte> temp = previous;
+                    previous = row;
+                    row = temp;
                 }
             }
             if (zlib.ReadByte() != -1) throw new InvalidDataException("Excess PNG image data.");
             if ((adlerB << 16 | adlerA) != expectedAdler) throw new InvalidDataException("PNG zlib checksum mismatch.");
+            return image;
         }
-        catch (EndOfStreamException e) { throw new InvalidDataException("Truncated PNG image data.", e); }
-        return new GrayImage(pixels, width, height);
+        catch (EndOfStreamException e)
+        {
+            image?.Dispose();
+            throw new InvalidDataException("Truncated PNG image data.", e);
+        }
+        catch
+        {
+            image?.Dispose();
+            throw;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rows, clearArray: true);
+        }
     }
 
-    private static byte Luminance(byte[] row, int x, int color, int channels, int depth, byte[]? palette, byte[]? transparency)
+    private static byte Luminance(ReadOnlySpan<byte> row, int x, int color, int channels, int depth, byte[]? palette, byte[]? transparency)
     {
-        int Sample(int component)
+        static int Sample(ReadOnlySpan<byte> row, int x, int channels, int depth, int component)
         {
             int index = x * channels + component;
-            if (depth == 16) return BinaryPrimitives.ReadUInt16BigEndian(row.AsSpan(index * 2));
+            if (depth == 16) return BinaryPrimitives.ReadUInt16BigEndian(row[(index * 2)..]);
             if (depth == 8) return row[index];
             int bit = index * depth;
             return (row[bit / 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1);
@@ -149,23 +171,23 @@ internal static class PngReader
         int red, green, blue, alpha = 255;
         if (color == 3)
         {
-            int index = Sample(0);
+            int index = Sample(row, x, channels, depth, 0);
             if (palette == null || index * 3 + 2 >= palette.Length) throw new InvalidDataException("Palette index out of range.");
             red = palette[index * 3]; green = palette[index * 3 + 1]; blue = palette[index * 3 + 2];
             if (transparency != null && index < transparency.Length) alpha = transparency[index];
         }
         else if (color is 0 or 4)
         {
-            int gray = Sample(0);
+            int gray = Sample(row, x, channels, depth, 0);
             red = green = blue = gray * 255 / max;
-            if (color == 4) alpha = Sample(1) * 255 / max;
+            if (color == 4) alpha = Sample(row, x, channels, depth, 1) * 255 / max;
             else if (transparency != null && gray == BinaryPrimitives.ReadUInt16BigEndian(transparency)) alpha = 0;
         }
         else
         {
-            int r = Sample(0), g = Sample(1), b = Sample(2);
+            int r = Sample(row, x, channels, depth, 0), g = Sample(row, x, channels, depth, 1), b = Sample(row, x, channels, depth, 2);
             red = r * 255 / max; green = g * 255 / max; blue = b * 255 / max;
-            if (color == 6) alpha = Sample(3) * 255 / max;
+            if (color == 6) alpha = Sample(row, x, channels, depth, 3) * 255 / max;
             else if (transparency != null && r == BinaryPrimitives.ReadUInt16BigEndian(transparency) &&
                 g == BinaryPrimitives.ReadUInt16BigEndian(transparency.AsSpan(2)) && b == BinaryPrimitives.ReadUInt16BigEndian(transparency.AsSpan(4))) alpha = 0;
         }
@@ -180,10 +202,20 @@ internal static class PngReader
         return a <= b && a <= c ? left : b <= c ? above : upperLeft;
     }
 
-    private static uint UpdateCrc(uint crc, byte value)
+    private static readonly uint[] CrcTable = CreateCrcTable();
+
+    private static uint[] CreateCrcTable()
     {
-        crc ^= value;
-        for (int i = 0; i < 8; i++) crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xEDB88320u);
-        return crc;
+        var table = new uint[256];
+        for (uint i = 0; i < table.Length; i++)
+        {
+            uint crc = i;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xEDB88320u);
+            table[i] = crc;
+        }
+        return table;
     }
+
+    private static uint UpdateCrc(uint crc, byte value) => (crc >> 8) ^ CrcTable[(crc ^ value) & 255];
 }

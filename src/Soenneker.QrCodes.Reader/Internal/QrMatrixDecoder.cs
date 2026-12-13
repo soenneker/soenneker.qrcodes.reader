@@ -1,35 +1,44 @@
 using System;
 using System.Numerics;
+using System.Threading;
 
 namespace Soenneker.QrCodes.Reader.Internal;
 
 internal static class QrMatrixDecoder
 {
-    internal static QrCodeReadResult? Decode(bool[,] modules, bool mirrored)
+    // One immutable pattern per encountered version, bounded by the 40 Model 2 sizes.
+    private static readonly bool[][,] ReservedPatterns = new bool[40][,];
+
+    internal static QrCodeReadResult? Decode(bool[,] modules, bool mirrored, bool inverted = false)
     {
-        int size = modules.GetLength(0);
         for (int mirror = 0; mirror < (mirrored ? 2 : 1); mirror++)
             for (int rotation = 0; rotation < 4; rotation++)
             {
-                var grid = new bool[size, size];
-                for (int y = 0; y < size; y++)
-                    for (int x = 0; x < size; x++)
-                    {
-                        int sx = mirror == 0 ? x : size - x - 1, sy = y;
-                        for (int r = 0; r < rotation; r++) (sx, sy) = (size - sy - 1, sx);
-                        grid[y, x] = modules[sy, sx];
-                    }
-                QrCodeReadResult? result = DecodeUpright(grid);
+                QrCodeReadResult? result = DecodeUpright(modules, mirror != 0, rotation, inverted);
                 if (result != null) return result;
             }
         return null;
     }
 
-    private static QrCodeReadResult? DecodeUpright(bool[,] grid)
+    private static QrCodeReadResult? DecodeUpright(bool[,] grid, bool mirror, int rotation, bool inverted)
     {
         int size = grid.GetLength(0), version = (size - 17) / 4;
+        // Map only cells we actually read. Most invalid orientations fail the format check.
+        bool Cell(int x, int y)
+        {
+            if (mirror) x = size - x - 1;
+            bool value = rotation switch
+            {
+                0 => grid[y, x],
+                1 => grid[x, size - y - 1],
+                2 => grid[size - y - 1, size - x - 1],
+                _ => grid[size - x - 1, y]
+            };
+            return value != inverted;
+        }
+
         int first = 0, second = 0;
-        void Add(int bit, int x, int y, ref int value) { if (grid[y, x]) value |= 1 << bit; }
+        void Add(int bit, int x, int y, ref int value) { if (Cell(x, y)) value |= 1 << bit; }
         for (int i = 0; i < 6; i++) Add(i, 8, i, ref first);
         Add(6, 8, 7, ref first); Add(7, 8, 8, ref first); Add(8, 7, 8, ref first);
         for (int i = 9; i < 15; i++) Add(i, 14 - i, 8, ref first);
@@ -58,8 +67,16 @@ internal static class QrMatrixDecoder
         int mask = format & 7;
         int[] layout = QrBlockTable.Rows[(version - 1) * 4 + level];
         int count = layout[2] + layout[4];
-        var codewords = new byte[layout[0] + count * layout[1]];
-        bool[,] reserved = Reserved(version);
+        // Data and correction words together never exceed 3706 bytes.
+        Span<byte> codewords = stackalloc byte[layout[0] + count * layout[1]];
+        codewords.Clear();
+        ref bool[,] slot = ref ReservedPatterns[version - 1];
+        bool[,]? reserved = Volatile.Read(ref slot);
+        if (reserved is null)
+        {
+            reserved = Reserved(version);
+            Interlocked.CompareExchange(ref slot, reserved, null);
+        }
         int position = 0;
         bool up = true;
         for (int right = size - 1; right > 0; right -= 2)
@@ -71,7 +88,7 @@ internal static class QrMatrixDecoder
                 for (int x = right; x >= right - 1; x--)
                 {
                     if (reserved[y, x]) continue;
-                    if (position < codewords.Length * 8 && grid[y, x] != Mask(mask, x, y))
+                    if (position < codewords.Length * 8 && Cell(x, y) != Mask(mask, x, y))
                         codewords[position / 8] |= (byte)(1 << (7 - position % 8));
                     position++;
                 }
@@ -79,24 +96,25 @@ internal static class QrMatrixDecoder
             up = !up;
         }
         if (position < codewords.Length * 8) return null;
-        var blocks = new byte[count][];
-        for (int i = 0; i < count; i++) blocks[i] = new byte[(i < layout[2] ? layout[3] : layout[5]) + layout[1]];
-        position = 0;
-        for (int col = 0; col < Math.Max(layout[3], layout[5]); col++)
-            for (int i = 0; i < count; i++)
-                if (col < blocks[i].Length - layout[1]) blocks[i][col] = codewords[position++];
-        for (int col = 0; col < layout[1]; col++)
-            for (int i = 0; i < count; i++) blocks[i][blocks[i].Length - layout[1] + col] = codewords[position++];
-        var data = new byte[layout[0]];
+        Span<byte> scratch = stackalloc byte[Math.Max(layout[3], layout[5]) + layout[1]];
+        Span<byte> data = stackalloc byte[layout[0]];
         position = 0;
         int corrected = 0;
-        foreach (byte[] block in blocks)
+        for (int i = 0; i < count; i++)
         {
+            int length = i < layout[2] ? layout[3] : layout[5];
+            Span<byte> block = scratch[..(length + layout[1])];
+            for (int col = 0; col < layout[3]; col++)
+                block[col] = codewords[col * count + i];
+            if (length > layout[3])
+                block[length - 1] = codewords[layout[3] * count + i - layout[2]];
+            for (int col = 0; col < layout[1]; col++)
+                block[length + col] = codewords[layout[0] + col * count + i];
+
             int repairs = QrReedSolomon.Correct(block, layout[1]);
             if (repairs < 0) return null;
             corrected += repairs;
-            int length = block.Length - layout[1];
-            block.AsSpan(0, length).CopyTo(data.AsSpan(position));
+            block[..length].CopyTo(data[position..]);
             position += length;
         }
         return QrPayloadDecoder.Decode(data, version, (QrCodeErrorCorrection)level, corrected);
@@ -132,7 +150,7 @@ internal static class QrMatrixDecoder
         {
             int count = version / 7 + 2;
             int step = version == 32 ? 26 : ((version * 4 + count * 2 + 1) / (count * 2 - 2)) * 2;
-            var centers = new int[count];
+            Span<int> centers = stackalloc int[count];
             centers[0] = 6;
             for (int i = count - 1, coordinate = size - 7; i > 0; i--, coordinate -= step) centers[i] = coordinate;
             for (int row = 0; row < count; row++)

@@ -7,35 +7,36 @@ internal sealed class QrProjectiveTransform
     private readonly double[] _coefficients;
     private QrProjectiveTransform(double[] coefficients) => _coefficients = coefficients;
 
-    internal static QrProjectiveTransform? Create(QrPoint[] source, QrPoint[] destination)
+    internal static QrProjectiveTransform? Create(ReadOnlySpan<QrPoint> source, ReadOnlySpan<QrPoint> destination)
     {
-        var system = new double[8, 9];
+        Span<double> system = stackalloc double[8 * 9];
+        system.Clear();
         for (int i = 0; i < 4; i++)
         {
             double x = source[i].X, y = source[i].Y, u = destination[i].X, v = destination[i].Y;
             int row = i * 2;
-            system[row, 0] = x; system[row, 1] = y; system[row, 2] = 1;
-            system[row, 6] = -u * x; system[row, 7] = -u * y; system[row, 8] = u;
-            system[row + 1, 3] = x; system[row + 1, 4] = y; system[row + 1, 5] = 1;
-            system[row + 1, 6] = -v * x; system[row + 1, 7] = -v * y; system[row + 1, 8] = v;
+            system[row * 9 + 0] = x; system[row * 9 + 1] = y; system[row * 9 + 2] = 1;
+            system[row * 9 + 6] = -u * x; system[row * 9 + 7] = -u * y; system[row * 9 + 8] = u;
+            system[(row + 1) * 9 + 3] = x; system[(row + 1) * 9 + 4] = y; system[(row + 1) * 9 + 5] = 1;
+            system[(row + 1) * 9 + 6] = -v * x; system[(row + 1) * 9 + 7] = -v * y; system[(row + 1) * 9 + 8] = v;
         }
         for (int col = 0; col < 8; col++)
         {
             int pivot = col;
-            for (int row = col + 1; row < 8; row++) if (Math.Abs(system[row, col]) > Math.Abs(system[pivot, col])) pivot = row;
-            if (Math.Abs(system[pivot, col]) < 1e-10) return null;
-            for (int j = col; j <= 8; j++) (system[col, j], system[pivot, j]) = (system[pivot, j], system[col, j]);
-            double divisor = system[col, col];
-            for (int j = col; j <= 8; j++) system[col, j] /= divisor;
+            for (int row = col + 1; row < 8; row++) if (Math.Abs(system[row * 9 + col]) > Math.Abs(system[pivot * 9 + col])) pivot = row;
+            if (Math.Abs(system[pivot * 9 + col]) < 1e-10) return null;
+            for (int j = col; j <= 8; j++) (system[col * 9 + j], system[pivot * 9 + j]) = (system[pivot * 9 + j], system[col * 9 + j]);
+            double divisor = system[col * 9 + col];
+            for (int j = col; j <= 8; j++) system[col * 9 + j] /= divisor;
             for (int row = 0; row < 8; row++)
             {
                 if (row == col) continue;
-                double factor = system[row, col];
-                for (int j = col; j <= 8; j++) system[row, j] -= factor * system[col, j];
+                double factor = system[row * 9 + col];
+                for (int j = col; j <= 8; j++) system[row * 9 + j] -= factor * system[col * 9 + j];
             }
         }
         var coefficients = new double[8];
-        for (int i = 0; i < 8; i++) coefficients[i] = system[i, 8];
+        for (int i = 0; i < 8; i++) coefficients[i] = system[i * 9 + 8];
         return new QrProjectiveTransform(coefficients);
     }
 

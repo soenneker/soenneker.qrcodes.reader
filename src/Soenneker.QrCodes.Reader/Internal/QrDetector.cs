@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Buffers;
 
 namespace Soenneker.QrCodes.Reader.Internal;
 
@@ -10,18 +11,26 @@ internal static class QrDetector
     {
         if (width < 21 || height < 21) return null;
         int threshold = Threshold(pixels);
-        for (int adaptive = 0; adaptive < 2; adaptive++)
+        bool[] binary = ArrayPool<bool>.Shared.Rent(pixels.Length);
+        try
         {
-            bool[] binary = Binarize(pixels, width, height, threshold, adaptive != 0);
-            for (int polarity = 0; polarity < (options.TryInverted ? 2 : 1); polarity++)
+            for (int adaptive = 0; adaptive < 2; adaptive++)
             {
-                if (polarity != 0)
-                    for (int i = 0; i < binary.Length; i++) binary[i] = !binary[i];
-                QrCodeReadResult? result = Detect(binary, width, height, options.TryMirrored);
-                if (result != null) return result;
+                Binarize(pixels, width, height, threshold, adaptive != 0, binary.AsSpan(0, pixels.Length));
+                for (int polarity = 0; polarity < (options.TryInverted ? 2 : 1); polarity++)
+                {
+                    if (polarity != 0)
+                        for (int i = 0; i < pixels.Length; i++) binary[i] = !binary[i];
+                    QrCodeReadResult? result = Detect(binary, width, height, options.TryMirrored);
+                    if (result != null) return result;
+                }
             }
+            return null;
         }
-        return null;
+        finally
+        {
+            ArrayPool<bool>.Shared.Return(binary, clearArray: true);
+        }
     }
 
     private static int Threshold(ReadOnlySpan<byte> pixels)
@@ -45,45 +54,50 @@ internal static class QrDetector
         return result;
     }
 
-    private static bool[] Binarize(ReadOnlySpan<byte> pixels, int width, int height, int global, bool adaptive)
+    private static void Binarize(ReadOnlySpan<byte> pixels, int width, int height, int global, bool adaptive, Span<bool> result)
     {
-        var result = new bool[pixels.Length];
         if (!adaptive)
         {
             for (int i = 0; i < result.Length; i++) result[i] = pixels[i] <= global;
-            return result;
+            return;
         }
         const int block = 8;
         int columns = (width + block - 1) / block, rows = (height + block - 1) / block;
-        var thresholds = new int[columns * rows];
-        for (int by = 0; by < rows; by++)
-            for (int bx = 0; bx < columns; bx++)
-            {
-                int min = 255, max = 0;
-                for (int y = by * block; y < Math.Min(height, (by + 1) * block); y++)
-                    for (int x = bx * block; x < Math.Min(width, (bx + 1) * block); x++)
-                    {
-                        int value = pixels[y * width + x];
-                        min = Math.Min(min, value); max = Math.Max(max, value);
-                    }
-                thresholds[by * columns + bx] = max - min >= 24 ? (max + min) / 2 : -1;
-            }
-        for (int by = 0; by < rows; by++)
-            for (int bx = 0; bx < columns; bx++)
-            {
-                int sum = 0, count = 0;
-                for (int y = Math.Max(0, by - 2); y <= Math.Min(rows - 1, by + 2); y++)
-                    for (int x = Math.Max(0, bx - 2); x <= Math.Min(columns - 1, bx + 2); x++)
-                    {
-                        int value = thresholds[y * columns + x];
-                        if (value >= 0) { sum += value; count++; }
-                    }
-                int threshold = count == 0 ? global : sum / count;
-                for (int y = by * block; y < Math.Min(height, (by + 1) * block); y++)
-                    for (int x = bx * block; x < Math.Min(width, (bx + 1) * block); x++)
-                        result[y * width + x] = pixels[y * width + x] <= threshold;
-            }
-        return result;
+        int[] thresholds = ArrayPool<int>.Shared.Rent(columns * rows);
+        try
+        {
+            for (int by = 0; by < rows; by++)
+                for (int bx = 0; bx < columns; bx++)
+                {
+                    int min = 255, max = 0;
+                    for (int y = by * block; y < Math.Min(height, (by + 1) * block); y++)
+                        for (int x = bx * block; x < Math.Min(width, (bx + 1) * block); x++)
+                        {
+                            int value = pixels[y * width + x];
+                            min = Math.Min(min, value); max = Math.Max(max, value);
+                        }
+                    thresholds[by * columns + bx] = max - min >= 24 ? (max + min) / 2 : -1;
+                }
+            for (int by = 0; by < rows; by++)
+                for (int bx = 0; bx < columns; bx++)
+                {
+                    int sum = 0, count = 0;
+                    for (int y = Math.Max(0, by - 2); y <= Math.Min(rows - 1, by + 2); y++)
+                        for (int x = Math.Max(0, bx - 2); x <= Math.Min(columns - 1, bx + 2); x++)
+                        {
+                            int value = thresholds[y * columns + x];
+                            if (value >= 0) { sum += value; count++; }
+                        }
+                    int threshold = count == 0 ? global : sum / count;
+                    for (int y = by * block; y < Math.Min(height, (by + 1) * block); y++)
+                        for (int x = bx * block; x < Math.Min(width, (bx + 1) * block); x++)
+                            result[y * width + x] = pixels[y * width + x] <= threshold;
+                }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(thresholds, clearArray: true);
+        }
     }
 
     private static bool Ratio(ReadOnlySpan<int> runs)
@@ -148,7 +162,17 @@ internal static class QrDetector
                         if (double.IsFinite(refinedX) && DiagonalCheck(image, width, height, (int)refinedX, (int)cy, 1) &&
                             DiagonalCheck(image, width, height, (int)refinedX, (int)cy, -1))
                         {
-                            int match = found.FindIndex(p => Math.Abs(p.X - refinedX) <= module * 2 && Math.Abs(p.Y - cy) <= module * 2 && Math.Abs(p.Module - module) < module);
+                            int match = -1;
+                            for (int i = 0; i < found.Count; i++)
+                            {
+                                QrFinderPattern candidate = found[i];
+                                if (Math.Abs(candidate.X - refinedX) <= module * 2 && Math.Abs(candidate.Y - cy) <= module * 2 &&
+                                    Math.Abs(candidate.Module - module) < module)
+                                {
+                                    match = i;
+                                    break;
+                                }
+                            }
                             if (match >= 0)
                             {
                                 QrFinderPattern p = found[match];
@@ -162,6 +186,7 @@ internal static class QrDetector
                 start = x; color = !color;
             }
         }
+        if (found.Count < 3) return found;
         return found.OrderByDescending(p => p.Hits).Take(32).ToList();
     }
 
@@ -188,6 +213,7 @@ internal static class QrDetector
     {
         List<QrFinderPattern> points = Finders(image, width, height);
         int attempts = 0;
+        Span<QrPoint> alignments = stackalloc QrPoint[4];
         for (int a = 0; a < points.Count; a++)
             for (int b = a + 1; b < points.Count; b++)
                 for (int c = b + 1; c < points.Count; c++)
@@ -214,7 +240,8 @@ internal static class QrDetector
                             QrCodeReadResult? result = Sample(image, width, height, tl, tr, bl, size, null, mirrored);
                             if (result != null) return result;
                             if (version == 1) continue;
-                            foreach (QrPoint alignment in Alignments(image, width, height, tl, tr, bl, size))
+                            int count = Alignments(image, width, height, tl, tr, bl, size, alignments);
+                            foreach (QrPoint alignment in alignments[..count])
                             {
                                 result = Sample(image, width, height, tl, tr, bl, size, alignment, mirrored);
                                 if (result != null) return result;
@@ -270,7 +297,7 @@ internal static class QrDetector
         return QrMatrixDecoder.Decode(modules, mirrored);
     }
 
-    private static IEnumerable<QrPoint> Alignments(bool[] image, int width, int height, QrFinderPattern tl, QrFinderPattern tr, QrFinderPattern bl, int size)
+    private static int Alignments(bool[] image, int width, int height, QrFinderPattern tl, QrFinderPattern tr, QrFinderPattern bl, int size, Span<QrPoint> candidates)
     {
         double ux = (tr.X - tl.X) / (size - 7), uy = (tr.Y - tl.Y) / (size - 7);
         double vx = (bl.X - tl.X) / (size - 7), vy = (bl.Y - tl.Y) / (size - 7);
@@ -278,7 +305,8 @@ internal static class QrDetector
         double module = (double.Hypot(ux, uy) + double.Hypot(vx, vy)) / 2;
         double step = Math.Max(1, module / 2);
         double radius = Math.Min(module * 12, Math.Min(width, height) / 3.0);
-        var candidates = new List<(QrPoint Point, double Score)>();
+        Span<double> scores = stackalloc double[candidates.Length];
+        int count = 0;
         for (double y = Math.Max(0, cy - radius); y < Math.Min(height, cy + radius); y += step)
             for (double x = Math.Max(0, cx - radius); x < Math.Min(width, cx + radius); x += step)
             {
@@ -292,8 +320,20 @@ internal static class QrDetector
                         if (sx < 0 || sy < 0 || sx >= width || sy >= height || image[sy * width + sx] != expected) mismatch++;
                     }
                 if (mismatch > 2) continue;
-                candidates.Add((new QrPoint(x, y), mismatch * radius * 2 + double.Hypot(x - cx, y - cy)));
+                // Maintain the best four in stable score order without collecting every candidate.
+                double score = mismatch * radius * 2 + double.Hypot(x - cx, y - cy);
+                int index = count;
+                while (index > 0 && score < scores[index - 1]) index--;
+                if (index == candidates.Length) continue;
+                if (count < candidates.Length) count++;
+                for (int i = count - 1; i > index; i--)
+                {
+                    scores[i] = scores[i - 1];
+                    candidates[i] = candidates[i - 1];
+                }
+                scores[index] = score;
+                candidates[index] = new QrPoint(x, y);
             }
-        return candidates.OrderBy(c => c.Score).Take(4).Select(c => c.Point);
+        return count;
     }
 }
