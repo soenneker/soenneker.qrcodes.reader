@@ -114,12 +114,21 @@ internal static class PngReader
                     int filter = zlib.ReadByte();
                     if (filter is < 0 or > 4) throw new InvalidDataException("Invalid PNG row filter.");
                     zlib.ReadExactly(row);
-                    adlerA = (adlerA + (uint)filter) % 65521;
-                    adlerB = (adlerB + adlerA) % 65521;
-                    foreach (byte value in row)
+                    adlerA += (uint)filter;
+                    adlerB += adlerA;
+                    // Reduce in bounded blocks so both sums fit in 32 bits even for all-255 rows.
+                    ReadOnlySpan<byte> remaining = row;
+                    while (!remaining.IsEmpty)
                     {
-                        adlerA = (adlerA + value) % 65521;
-                        adlerB = (adlerB + adlerA) % 65521;
+                        int count = Math.Min(4096, remaining.Length);
+                        foreach (byte value in remaining[..count])
+                        {
+                            adlerA += value;
+                            adlerB += adlerA;
+                        }
+                        adlerA %= 65521;
+                        adlerB %= 65521;
+                        remaining = remaining[count..];
                     }
                     for (int i = 0; filter != 0 && i < row.Length; i++)
                     {
@@ -129,9 +138,20 @@ internal static class PngReader
                         int predictor = filter switch { 0 => 0, 1 => left, 2 => above, 3 => (left + above) / 2, _ => Paeth(left, above, upperLeft) };
                         row[i] = unchecked((byte)(row[i] + predictor));
                     }
-                    for (int x = 0; x < passWidth; x++)
-                        pixels[(startY[pass] + y * stepY[pass]) * width + startX[pass] + x * stepX[pass]] =
-                            Luminance(row, x, color, channels, depth, palette, transparency);
+                    int offset = (startY[pass] + y * stepY[pass]) * width + startX[pass];
+                    if (color == 0 && transparency == null && stepX[pass] == 1 && depth == 8)
+                        row.CopyTo(pixels[offset..]);
+                    else if (color == 0 && transparency == null && stepX[pass] == 1 && depth == 1)
+                    {
+                        Span<byte> destination = pixels.Slice(offset, passWidth);
+                        for (int x = 0; x < destination.Length; x++)
+                            destination[x] = (byte)(((row[x >> 3] >> (7 - (x & 7))) & 1) * 255);
+                    }
+                    else
+                    {
+                        for (int x = 0; x < passWidth; x++)
+                            pixels[offset + x * stepX[pass]] = Luminance(row, x, color, channels, depth, palette, transparency);
+                    }
                     Span<byte> temp = previous;
                     previous = row;
                     row = temp;
