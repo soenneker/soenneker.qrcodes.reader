@@ -9,6 +9,16 @@ internal static class QrMatrixDecoder
     // One immutable pattern per encountered version, bounded by the 40 Model 2 sizes.
     private static readonly bool[][,] ReservedPatterns = new bool[40][,];
 
+    private static readonly int[] FormatCodes = CreateFormatCodes();
+
+    private static int[] CreateFormatCodes()
+    {
+        var codes = new int[32];
+        for (int i = 0; i < codes.Length; i++)
+            codes[i] = Bch(i, 10, 0x537) ^ 0x5412;
+        return codes;
+    }
+
     internal static QrCodeReadResult? Decode(bool[,] modules, bool mirrored, bool inverted = false)
     {
         for (int mirror = 0; mirror < (mirrored ? 2 : 1); mirror++)
@@ -45,11 +55,16 @@ internal static class QrMatrixDecoder
         for (int i = 0; i < 8; i++) Add(i, size - 1 - i, 8, ref second);
         for (int i = 8; i < 15; i++) Add(i, 8, size - 15 + i, ref second);
         int format = -1, distance = 4;
-        for (int candidate = 0; candidate < 32; candidate++)
+        for (int candidate = 0; candidate < FormatCodes.Length; candidate++)
         {
-            int encoded = Bch(candidate, 10, 0x537) ^ 0x5412;
+            int encoded = FormatCodes[candidate];
             int difference = Math.Min(BitOperations.PopCount((uint)(encoded ^ first)), BitOperations.PopCount((uint)(encoded ^ second)));
-            if (difference < distance) { distance = difference; format = candidate; }
+            if (difference < distance)
+            {
+                distance = difference;
+                format = candidate;
+                if (distance == 0) break;
+            }
         }
         if (format < 0) return null;
         if (version >= 7)

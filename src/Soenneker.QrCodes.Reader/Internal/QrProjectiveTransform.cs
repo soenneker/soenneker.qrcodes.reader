@@ -2,12 +2,9 @@ using System;
 
 namespace Soenneker.QrCodes.Reader.Internal;
 
-internal sealed class QrProjectiveTransform
+internal static class QrProjectiveTransform
 {
-    private readonly double[] _coefficients;
-    private QrProjectiveTransform(double[] coefficients) => _coefficients = coefficients;
-
-    internal static QrProjectiveTransform? Create(ReadOnlySpan<QrPoint> source, ReadOnlySpan<QrPoint> destination)
+    internal static bool TryCreate(ReadOnlySpan<QrPoint> source, ReadOnlySpan<QrPoint> destination, Span<double> coefficients)
     {
         Span<double> system = stackalloc double[8 * 9];
         system.Clear();
@@ -24,7 +21,7 @@ internal sealed class QrProjectiveTransform
         {
             int pivot = col;
             for (int row = col + 1; row < 8; row++) if (Math.Abs(system[row * 9 + col]) > Math.Abs(system[pivot * 9 + col])) pivot = row;
-            if (Math.Abs(system[pivot * 9 + col]) < 1e-10) return null;
+            if (Math.Abs(system[pivot * 9 + col]) < 1e-10) return false;
             for (int j = col; j <= 8; j++) (system[col * 9 + j], system[pivot * 9 + j]) = (system[pivot * 9 + j], system[col * 9 + j]);
             double divisor = system[col * 9 + col];
             for (int j = col; j <= 8; j++) system[col * 9 + j] /= divisor;
@@ -35,15 +32,14 @@ internal sealed class QrProjectiveTransform
                 for (int j = col; j <= 8; j++) system[row * 9 + j] -= factor * system[col * 9 + j];
             }
         }
-        var coefficients = new double[8];
         for (int i = 0; i < 8; i++) coefficients[i] = system[i * 9 + 8];
-        return new QrProjectiveTransform(coefficients);
+        return true;
     }
 
-    internal QrPoint Map(double x, double y)
+    internal static QrPoint Map(ReadOnlySpan<double> coefficients, double x, double y)
     {
-        double denominator = _coefficients[6] * x + _coefficients[7] * y + 1;
-        return new QrPoint((_coefficients[0] * x + _coefficients[1] * y + _coefficients[2]) / denominator,
-            (_coefficients[3] * x + _coefficients[4] * y + _coefficients[5]) / denominator);
+        double denominator = coefficients[6] * x + coefficients[7] * y + 1;
+        return new QrPoint((coefficients[0] * x + coefficients[1] * y + coefficients[2]) / denominator,
+            (coefficients[3] * x + coefficients[4] * y + coefficients[5]) / denominator);
     }
 }

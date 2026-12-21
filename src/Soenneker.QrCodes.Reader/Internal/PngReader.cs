@@ -16,8 +16,8 @@ internal static class PngReader
             throw new InvalidDataException("Invalid PNG signature.");
         int width = 0, height = 0, depth = 0, color = 0, channels = 0, interlace = 0;
         bool header = false, imageData = false, imageEnded = false, ended = false;
-        byte[]? palette = null, transparency = null;
-        using var compressed = new MemoryStream();
+        ReadOnlySpan<byte> palette = default, transparency = default;
+        int firstChunk = 0, compressedLength = 0;
         int position = 8;
         while (position < png.Length)
         {
@@ -54,22 +54,23 @@ internal static class PngReader
             }
             else if (type.SequenceEqual("PLTE"u8))
             {
-                if (imageData || palette != null || transparency != null || length == 0 || length % 3 != 0 || length > 768 || color is 0 or 4 || (color == 3 && length / 3 > (1 << depth)))
+                if (imageData || !palette.IsEmpty || !transparency.IsEmpty || length == 0 || length % 3 != 0 || length > 768 || color is 0 or 4 || (color == 3 && length / 3 > (1 << depth)))
                     throw new InvalidDataException("Invalid PNG palette.");
-                palette = data.ToArray();
+                palette = data;
             }
             else if (type.SequenceEqual("tRNS"u8))
             {
-                if (imageData || transparency != null || color is 4 or 6 || (color == 0 && length != 2) || (color == 2 && length != 6) ||
-                    (color == 3 && (palette == null || length == 0 || length > palette.Length / 3)))
+                if (imageData || !transparency.IsEmpty || color is 4 or 6 || (color == 0 && length != 2) || (color == 2 && length != 6) ||
+                    (color == 3 && (palette.IsEmpty || length == 0 || length > palette.Length / 3)))
                     throw new InvalidDataException("Invalid PNG transparency.");
-                transparency = data.ToArray();
+                transparency = data;
             }
             else if (type.SequenceEqual("IDAT"u8))
             {
-                if (imageEnded || (color == 3 && palette == null)) throw new InvalidDataException("Invalid IDAT sequence.");
+                if (imageEnded || (color == 3 && palette.IsEmpty)) throw new InvalidDataException("Invalid IDAT sequence.");
+                if (!imageData) firstChunk = position - length - 12;
                 imageData = true;
-                compressed.Write(data);
+                compressedLength += length;
             }
             else if (type.SequenceEqual("IEND"u8))
             {
@@ -80,19 +81,32 @@ internal static class PngReader
             else if ((type[0] & 32) == 0) throw new InvalidDataException("Unknown critical PNG chunk.");
         }
         if (!ended) throw new InvalidDataException("PNG has no IEND.");
-        ReadOnlySpan<byte> zlibBytes = compressed.GetBuffer().AsSpan(0, (int)compressed.Length);
-        if (zlibBytes.Length < 6 || (zlibBytes[0] & 15) != 8 || zlibBytes[0] >> 4 > 7 ||
-            ((zlibBytes[0] << 8) | zlibBytes[1]) % 31 != 0 || (zlibBytes[1] & 32) != 0)
-            throw new InvalidDataException("Invalid PNG zlib header.");
-        uint expectedAdler = BinaryPrimitives.ReadUInt32BigEndian(zlibBytes[^4..]);
-        uint adlerA = 1, adlerB = 0;
-        compressed.Position = 0;
+        if (compressedLength < 6) throw new InvalidDataException("Invalid PNG zlib header.");
         int maxRowBytes = (width * channels * depth + 7) / 8;
-        byte[] rows = ArrayPool<byte>.Shared.Rent(2 * maxRowBytes);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(compressedLength);
+        byte[]? rows = null;
         GrayImage? image = null;
         try
         {
+            // IDAT chunks are consecutive. Only expose their payloads to the inflater.
+            Span<byte> zlibBytes = buffer.AsSpan(0, compressedLength);
+            int written = 0;
+            for (int chunk = firstChunk; written < compressedLength;)
+            {
+                int length = BinaryPrimitives.ReadInt32BigEndian(png[chunk..]);
+                png.Slice(chunk + 8, length).CopyTo(zlibBytes[written..]);
+                written += length;
+                chunk += 12 + length;
+            }
+
+            if ((zlibBytes[0] & 15) != 8 || zlibBytes[0] >> 4 > 7 ||
+                ((zlibBytes[0] << 8) | zlibBytes[1]) % 31 != 0 || (zlibBytes[1] & 32) != 0)
+                throw new InvalidDataException("Invalid PNG zlib header.");
+            uint expectedAdler = BinaryPrimitives.ReadUInt32BigEndian(zlibBytes[^4..]);
+            uint adlerA = 1, adlerB = 0;
+            using var compressed = new MemoryStream(buffer, 0, compressedLength, writable: false);
             using var zlib = new ZLibStream(compressed, CompressionMode.Decompress);
+            rows = ArrayPool<byte>.Shared.Rent(2 * maxRowBytes);
             image = new GrayImage(width, height);
             Span<byte> pixels = image.Pixels;
             ReadOnlySpan<int> startX = interlace == 0 ? [0] : [0, 4, 0, 2, 0, 1, 0];
@@ -139,12 +153,15 @@ internal static class PngReader
                         row[i] = unchecked((byte)(row[i] + predictor));
                     }
                     int offset = (startY[pass] + y * stepY[pass]) * width + startX[pass];
-                    if (color == 0 && transparency == null && stepX[pass] == 1 && depth == 8)
+                    if (color == 0 && transparency.IsEmpty && stepX[pass] == 1 && depth == 8)
                         row.CopyTo(pixels[offset..]);
-                    else if (color == 0 && transparency == null && stepX[pass] == 1 && depth == 1)
+                    else if (color == 0 && transparency.IsEmpty && stepX[pass] == 1 && depth == 1)
                     {
                         Span<byte> destination = pixels.Slice(offset, passWidth);
-                        for (int x = 0; x < destination.Length; x++)
+                        int x = 0;
+                        for (; x <= destination.Length - 8; x += 8)
+                            BinaryPrimitives.WriteUInt64LittleEndian(destination[x..], ExpandedPixels[row[x >> 3]]);
+                        for (; x < destination.Length; x++)
                             destination[x] = (byte)(((row[x >> 3] >> (7 - (x & 7))) & 1) * 255);
                     }
                     else
@@ -173,11 +190,12 @@ internal static class PngReader
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rows, clearArray: true);
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            if (rows != null) ArrayPool<byte>.Shared.Return(rows, clearArray: true);
         }
     }
 
-    private static byte Luminance(ReadOnlySpan<byte> row, int x, int color, int channels, int depth, byte[]? palette, byte[]? transparency)
+    private static byte Luminance(ReadOnlySpan<byte> row, int x, int color, int channels, int depth, ReadOnlySpan<byte> palette, ReadOnlySpan<byte> transparency)
     {
         static int Sample(ReadOnlySpan<byte> row, int x, int channels, int depth, int component)
         {
@@ -192,24 +210,24 @@ internal static class PngReader
         if (color == 3)
         {
             int index = Sample(row, x, channels, depth, 0);
-            if (palette == null || index * 3 + 2 >= palette.Length) throw new InvalidDataException("Palette index out of range.");
+            if (palette.IsEmpty || index * 3 + 2 >= palette.Length) throw new InvalidDataException("Palette index out of range.");
             red = palette[index * 3]; green = palette[index * 3 + 1]; blue = palette[index * 3 + 2];
-            if (transparency != null && index < transparency.Length) alpha = transparency[index];
+            if (!transparency.IsEmpty && index < transparency.Length) alpha = transparency[index];
         }
         else if (color is 0 or 4)
         {
             int gray = Sample(row, x, channels, depth, 0);
             red = green = blue = gray * 255 / max;
             if (color == 4) alpha = Sample(row, x, channels, depth, 1) * 255 / max;
-            else if (transparency != null && gray == BinaryPrimitives.ReadUInt16BigEndian(transparency)) alpha = 0;
+            else if (!transparency.IsEmpty && gray == BinaryPrimitives.ReadUInt16BigEndian(transparency)) alpha = 0;
         }
         else
         {
             int r = Sample(row, x, channels, depth, 0), g = Sample(row, x, channels, depth, 1), b = Sample(row, x, channels, depth, 2);
             red = r * 255 / max; green = g * 255 / max; blue = b * 255 / max;
             if (color == 6) alpha = Sample(row, x, channels, depth, 3) * 255 / max;
-            else if (transparency != null && r == BinaryPrimitives.ReadUInt16BigEndian(transparency) &&
-                g == BinaryPrimitives.ReadUInt16BigEndian(transparency.AsSpan(2)) && b == BinaryPrimitives.ReadUInt16BigEndian(transparency.AsSpan(4))) alpha = 0;
+            else if (!transparency.IsEmpty && r == BinaryPrimitives.ReadUInt16BigEndian(transparency) &&
+                g == BinaryPrimitives.ReadUInt16BigEndian(transparency[2..]) && b == BinaryPrimitives.ReadUInt16BigEndian(transparency[4..])) alpha = 0;
         }
         int luminance = (red * 299 + green * 587 + blue * 114 + 500) / 1000;
         return (byte)((luminance * alpha + 255 * (255 - alpha) + 127) / 255);
@@ -220,6 +238,20 @@ internal static class PngReader
         int estimate = left + above - upperLeft;
         int a = Math.Abs(estimate - left), b = Math.Abs(estimate - above), c = Math.Abs(estimate - upperLeft);
         return a <= b && a <= c ? left : b <= c ? above : upperLeft;
+    }
+
+    private static readonly ulong[] ExpandedPixels = CreateExpandedPixels();
+
+    private static ulong[] CreateExpandedPixels()
+    {
+        var table = new ulong[256];
+        for (int value = 0; value < table.Length; value++)
+        {
+            for (int bit = 0; bit < 8; bit++)
+                if ((value & (128 >> bit)) != 0)
+                    table[value] |= 255UL << (8 * bit);
+        }
+        return table;
     }
 
     private static readonly uint[] CrcTable = CreateCrcTable();

@@ -1,12 +1,14 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Buffers;
+using System.Threading;
 
 namespace Soenneker.QrCodes.Reader.Internal;
 
 internal static class QrDetector
 {
+    // Retain at most one scratch grid per version. Each sampling pass overwrites every cell before decoding.
+    private static readonly bool[][,] ScratchGrids = new bool[40][,];
+
     internal static QrCodeReadResult? Read(ReadOnlySpan<byte> pixels, int width, int height, QrCodeReaderOptions options)
     {
         if (width < 21 || height < 21) return null;
@@ -136,9 +138,9 @@ internal static class QrDetector
         return Ratio(counts) ? (start + end) / 2.0 : double.NaN;
     }
 
-    private static List<QrFinderPattern> Finders(bool[] image, int width, int height)
+    private static int Finders(bool[] image, int width, int height, Span<QrFinderPattern> found)
     {
-        var found = new List<QrFinderPattern>();
+        int count = 0;
         Span<int> runs = stackalloc int[5];
         for (int y = 0; y < height; y++)
         {
@@ -163,7 +165,7 @@ internal static class QrDetector
                             DiagonalCheck(image, width, height, (int)refinedX, (int)cy, -1))
                         {
                             int match = -1;
-                            for (int i = 0; i < found.Count; i++)
+                            for (int i = 0; i < count; i++)
                             {
                                 QrFinderPattern candidate = found[i];
                                 if (Math.Abs(candidate.X - refinedX) <= module * 2 && Math.Abs(candidate.Y - cy) <= module * 2 &&
@@ -179,15 +181,43 @@ internal static class QrDetector
                                 int hits = p.Hits + 1;
                                 found[match] = new QrFinderPattern((p.X * p.Hits + refinedX) / hits, (p.Y * p.Hits + cy) / hits, (p.Module * p.Hits + module) / hits, hits);
                             }
-                            else if (found.Count < 512) found.Add(new QrFinderPattern(refinedX, cy, module, 1));
+                            else if (count < found.Length) found[count++] = new QrFinderPattern(refinedX, cy, module, 1);
                         }
                     }
                 }
                 start = x; color = !color;
             }
         }
-        if (found.Count < 3) return found;
-        return found.OrderByDescending(p => p.Hits).Take(32).ToList();
+        return count;
+    }
+
+    private static int SelectFinders(bool[] image, int width, int height, Span<QrFinderPattern> points)
+    {
+        QrFinderPattern[] found = ArrayPool<QrFinderPattern>.Shared.Rent(512);
+        try
+        {
+            int count = Finders(image, width, height, found.AsSpan(0, 512));
+            if (count < 3) return 0;
+
+            // Keep the strongest 32 in descending order, preserving discovery order on ties.
+            int used = 0;
+            for (int i = 0; i < count; i++)
+            {
+                QrFinderPattern candidate = found[i];
+                int index = used;
+                while (index > 0 && candidate.Hits > points[index - 1].Hits)
+                    index--;
+                if (index == points.Length) continue;
+                if (used < points.Length) used++;
+                points[index..(used - 1)].CopyTo(points[(index + 1)..]);
+                points[index] = candidate;
+            }
+            return used;
+        }
+        finally
+        {
+            ArrayPool<QrFinderPattern>.Shared.Return(found);
+        }
     }
 
     private static double Distance(QrFinderPattern a, QrFinderPattern b) => double.Hypot(a.X - b.X, a.Y - b.Y);
@@ -211,12 +241,13 @@ internal static class QrDetector
 
     private static QrCodeReadResult? Detect(bool[] image, int width, int height, bool mirrored)
     {
-        List<QrFinderPattern> points = Finders(image, width, height);
+        Span<QrFinderPattern> points = stackalloc QrFinderPattern[32];
+        int pointCount = SelectFinders(image, width, height, points);
         int attempts = 0;
         Span<QrPoint> alignments = stackalloc QrPoint[4];
-        for (int a = 0; a < points.Count; a++)
-            for (int b = a + 1; b < points.Count; b++)
-                for (int c = b + 1; c < points.Count; c++)
+        for (int a = 0; a < pointCount; a++)
+            for (int b = a + 1; b < pointCount; b++)
+                for (int c = b + 1; c < pointCount; c++)
                 {
                     QrFinderPattern tl = points[a], tr = points[b], bl = points[c];
                     double ab = Distance(tl, tr), ac = Distance(tl, bl), bc = Distance(tr, bl);
@@ -237,14 +268,24 @@ internal static class QrDetector
                             int version = estimated + (sign == 0 ? delta : -delta);
                             if (version is < 1 or > 40) continue;
                             int size = version * 4 + 17;
-                            QrCodeReadResult? result = Sample(image, width, height, tl, tr, bl, size, null, mirrored);
-                            if (result != null) return result;
-                            if (version == 1) continue;
-                            int count = Alignments(image, width, height, tl, tr, bl, size, alignments);
-                            foreach (QrPoint alignment in alignments[..count])
+                            ref bool[,] slot = ref ScratchGrids[version - 1];
+                            bool[,] modules = Interlocked.Exchange(ref slot, null!) ?? new bool[size, size];
+                            try
                             {
-                                result = Sample(image, width, height, tl, tr, bl, size, alignment, mirrored);
+                                QrCodeReadResult? result = Sample(image, width, height, tl, tr, bl, size, modules, null, mirrored);
                                 if (result != null) return result;
+                                if (version == 1) continue;
+                                int count = Alignments(image, width, height, tl, tr, bl, size, alignments);
+                                foreach (QrPoint alignment in alignments[..count])
+                                {
+                                    result = Sample(image, width, height, tl, tr, bl, size, modules, alignment, mirrored);
+                                    if (result != null) return result;
+                                }
+                            }
+                            finally
+                            {
+                                Array.Clear(modules);
+                                Volatile.Write(ref slot, modules);
                             }
                         }
                 }
@@ -274,23 +315,21 @@ internal static class QrDetector
     }
 
     private static QrCodeReadResult? Sample(bool[] image, int width, int height, QrFinderPattern tl, QrFinderPattern tr, QrFinderPattern bl,
-        int size, QrPoint? alignment, bool mirrored)
+        int size, bool[,] modules, QrPoint? alignment, bool mirrored)
     {
         double ux = (tr.X - tl.X) / (size - 7), uy = (tr.Y - tl.Y) / (size - 7);
         double vx = (bl.X - tl.X) / (size - 7), vy = (bl.Y - tl.Y) / (size - 7);
-        QrProjectiveTransform? transform = null;
+        Span<double> coefficients = stackalloc double[8];
         if (alignment.HasValue)
         {
-            transform = QrProjectiveTransform.Create(
+            if (!QrProjectiveTransform.TryCreate(
                 [new(3.5, 3.5), new(size - 3.5, 3.5), new(3.5, size - 3.5), new(size - 6.5, size - 6.5)],
-                [new(tl.X, tl.Y), new(tr.X, tr.Y), new(bl.X, bl.Y), alignment.Value]);
-            if (transform == null) return null;
+                [new(tl.X, tl.Y), new(tr.X, tr.Y), new(bl.X, bl.Y), alignment.Value], coefficients)) return null;
         }
-        var modules = new bool[size, size];
         for (int y = 0; y < size; y++)
             for (int x = 0; x < size; x++)
             {
-                QrPoint p = transform?.Map(x + 0.5, y + 0.5) ?? new QrPoint(tl.X + (x - 3) * ux + (y - 3) * vx, tl.Y + (x - 3) * uy + (y - 3) * vy);
+                QrPoint p = alignment.HasValue ? QrProjectiveTransform.Map(coefficients, x + 0.5, y + 0.5) : new QrPoint(tl.X + (x - 3) * ux + (y - 3) * vx, tl.Y + (x - 3) * uy + (y - 3) * vy);
                 if (!double.IsFinite(p.X) || !double.IsFinite(p.Y) || p.X < 0 || p.Y < 0 || p.X >= width || p.Y >= height) return null;
                 modules[y, x] = image[(int)p.Y * width + (int)p.X];
             }
