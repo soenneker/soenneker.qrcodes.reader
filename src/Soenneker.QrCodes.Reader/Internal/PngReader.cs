@@ -106,7 +106,7 @@ internal static class PngReader
             uint adlerA = 1, adlerB = 0;
             using var compressed = new MemoryStream(buffer, 0, compressedLength, writable: false);
             using var zlib = new ZLibStream(compressed, CompressionMode.Decompress);
-            rows = ArrayPool<byte>.Shared.Rent(2 * maxRowBytes);
+            rows = ArrayPool<byte>.Shared.Rent(2 * (maxRowBytes + 1));
             image = new GrayImage(width, height);
             Span<byte> pixels = image.Pixels;
             ReadOnlySpan<int> startX = interlace == 0 ? [0] : [0, 4, 0, 2, 0, 1, 0];
@@ -120,14 +120,17 @@ internal static class PngReader
                 int passHeight = (height - startY[pass] + stepY[pass] - 1) / stepY[pass];
                 if (passWidth <= 0 || passHeight <= 0) continue;
                 int rowBytes = (passWidth * channels * depth + 7) / 8;
-                Span<byte> previous = rows.AsSpan(0, rowBytes);
-                Span<byte> row = rows.AsSpan(rowBytes, rowBytes);
-                previous.Clear();
+                // Include the filter byte in each buffer so a scanline needs one inflater read.
+                Span<byte> prior = rows.AsSpan(0, rowBytes + 1);
+                Span<byte> current = rows.AsSpan(rowBytes + 1, rowBytes + 1);
+                prior.Clear();
                 for (int y = 0; y < passHeight; y++)
                 {
-                    int filter = zlib.ReadByte();
-                    if (filter is < 0 or > 4) throw new InvalidDataException("Invalid PNG row filter.");
-                    zlib.ReadExactly(row);
+                    zlib.ReadExactly(current);
+                    int filter = current[0];
+                    if (filter > 4) throw new InvalidDataException("Invalid PNG row filter.");
+                    Span<byte> row = current[1..];
+                    Span<byte> previous = prior[1..];
                     adlerA += (uint)filter;
                     adlerB += adlerA;
                     // Reduce in bounded blocks so both sums fit in 32 bits even for all-255 rows.
@@ -169,9 +172,9 @@ internal static class PngReader
                         for (int x = 0; x < passWidth; x++)
                             pixels[offset + x * stepX[pass]] = Luminance(row, x, color, channels, depth, palette, transparency);
                     }
-                    Span<byte> temp = previous;
-                    previous = row;
-                    row = temp;
+                    Span<byte> temp = prior;
+                    prior = current;
+                    current = temp;
                 }
             }
             if (zlib.ReadByte() != -1) throw new InvalidDataException("Excess PNG image data.");
