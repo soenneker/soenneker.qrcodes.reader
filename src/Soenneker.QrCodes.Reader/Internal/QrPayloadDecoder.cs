@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using System.Buffers;
 using System.Text;
 
 namespace Soenneker.QrCodes.Reader.Internal;
@@ -17,8 +17,11 @@ internal static class QrPayloadDecoder
         // Keep the first segment as the result unless another segment actually follows.
         byte[]? firstBytes = null;
         string? firstText = null;
-        StringBuilder? text = null;
-        List<byte>? payload = null;
+        byte[]? secondBytes = null;
+        string? secondText = null;
+        (byte[] Bytes, string Text)[]? segments = null;
+        int segmentCount = 0, byteCount = 0, charCount = 0;
+
         void Append(byte[] bytes, string value)
         {
             if (firstBytes is null)
@@ -27,8 +30,37 @@ internal static class QrPayloadDecoder
                 firstText = value;
                 return;
             }
-            (payload ??= [.. firstBytes]).AddRange(bytes);
-            (text ??= new StringBuilder(firstText)).Append(value);
+
+            if (secondBytes is null)
+            {
+                secondBytes = bytes;
+                secondText = value;
+                return;
+            }
+
+            AppendAdditional(bytes, value);
+        }
+
+        void AppendAdditional(byte[] bytes, string value)
+        {
+            if (segments == null)
+            {
+                segments = ArrayPool<(byte[], string)>.Shared.Rent(8);
+                segments[segmentCount++] = (firstBytes!, firstText!);
+                segments[segmentCount++] = (secondBytes!, secondText!);
+                byteCount = firstBytes!.Length + secondBytes!.Length;
+                charCount = firstText!.Length + secondText!.Length;
+            }
+            else if (segmentCount == segments.Length)
+            {
+                var larger = ArrayPool<(byte[], string)>.Shared.Rent(segmentCount * 2);
+                segments.CopyTo(larger, 0);
+                ArrayPool<(byte[], string)>.Shared.Return(segments, clearArray: true);
+                segments = larger;
+            }
+            segments[segmentCount++] = (bytes, value);
+            byteCount += bytes.Length;
+            charCount += value.Length;
         }
 
         Encoding encoding = Encoding.Latin1;
@@ -155,9 +187,35 @@ internal static class QrPayloadDecoder
                     Append(bytes, Encoding.ASCII.GetString(bytes));
                 }
             }
+            if (segments != null)
+            {
+                var parts = segments.AsSpan(0, segmentCount);
+                firstBytes = GC.AllocateUninitializedArray<byte>(byteCount);
+                int offset = 0;
+                foreach (var part in parts)
+                {
+                    part.Bytes.CopyTo(firstBytes.AsSpan(offset));
+                    offset += part.Bytes.Length;
+                }
+
+                firstText = string.Create(charCount, parts, static (destination, source) =>
+                {
+                    foreach (var part in source)
+                    {
+                        part.Text.CopyTo(destination);
+                        destination = destination[part.Text.Length..];
+                    }
+                });
+            }
+            else if (secondBytes != null)
+            {
+                firstBytes = [.. firstBytes!, .. secondBytes];
+                firstText = string.Concat(firstText, secondText);
+            }
+
             return new QrCodeReadResult
             {
-                Text = text?.ToString() ?? firstText ?? string.Empty, PayloadBytes = payload?.ToArray() ?? firstBytes ?? [], Version = version,
+                Text = firstText ?? string.Empty, PayloadBytes = firstBytes ?? [], Version = version,
                 ErrorCorrection = level, CorrectedCodewords = corrected, IsGs1 = gs1,
                 Fnc1ApplicationIndicator = applicationIndicator,
                 SequenceNumber = sequence, SequenceCount = total, SequenceParity = parity
@@ -166,6 +224,11 @@ internal static class QrPayloadDecoder
         catch (FormatException) { return null; }
         catch (ArgumentException) { return null; }
         catch (NotSupportedException) { return null; }
+        finally
+        {
+            if (segments != null)
+                ArrayPool<(byte[], string)>.Shared.Return(segments, clearArray: true);
+        }
     }
 
     private static Encoding LegacyEncoding(int codePage) =>

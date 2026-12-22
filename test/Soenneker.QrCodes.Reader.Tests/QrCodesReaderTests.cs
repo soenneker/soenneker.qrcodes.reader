@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
+using Soenneker.QrCodes.Reader.Internal;
 using Soenneker.QrCodes.Reader.Registrars;
 using Soenneker.QrCodes.Reader.Abstract;
 using ZXing;
@@ -44,6 +45,20 @@ public sealed class QrCodesReaderTests
     internal static void Equal(string expected, QrCodeReadResult? actual)
     {
         if (actual?.Text != expected) throw new Exception($"Expected '{expected[..Math.Min(60, expected.Length)]}', got '{actual?.Text}'.");
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(20)]
+    public void Multiple_byte_segments_preserve_text_and_owned_payload(int pairs)
+    {
+        // Two byte-mode segments, each with a one-byte length and a single ASCII character.
+        byte[] data = [.. Enumerable.Repeat(new byte[] { 0x40, 0x14, 0x14, 0x01, 0x42 }, pairs).SelectMany(pair => pair), 0];
+        string expected = string.Concat(Enumerable.Repeat("AB", pairs));
+        var result = QrPayloadDecoder.Decode(data, 5, QrCodeErrorCorrection.Low, 0);
+        Equal(expected, result);
+        if (!result!.PayloadBytes.SequenceEqual(Encoding.ASCII.GetBytes(expected)))
+            throw new Exception("Segment bytes were not concatenated in order.");
     }
 
     [Test]
